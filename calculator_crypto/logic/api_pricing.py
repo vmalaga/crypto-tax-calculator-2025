@@ -1,6 +1,9 @@
 import datetime
 from functools import lru_cache
+from typing import Optional
+import os
 import pandas as pd
+import requests
 import yfinance as yf
 
 # --- DATOS PREDEFINIDOS DE TIPO DE CAMBIO USD/EUR PARA 2024 ---
@@ -135,6 +138,7 @@ YAHOO_CRYPTO_SYMBOLS = {
     "alt": "ALT-USD", 
     "pixel": "PIXEL-USD",
     "fdusd": "FDUSD-USD", 
+    "rwusd": "RWUSD-USD",
     "portal": "PORTAL-USD",
     "aevo": "AEVO-USD",
     "ethfi": "ETHFI-USD",
@@ -153,20 +157,114 @@ YAHOO_CRYPTO_SYMBOLS = {
     "bio": "BIO-USD", # Probablemente no exista en YF
 }
 
-# --- CACHÉS ---
-_yf_price_cache: dict[str, dict[datetime.date, float | None]] = {}
-_yf_fx_cache:    dict[datetime.date, float] = {}
+USD_LIKE_SYMBOLS = {"usd", "usdt", "usdc", "busd", "dai", "tusd", "fdusd", "rwusd"}
+PRESERVE_SYMBOLS = USD_LIKE_SYMBOLS | {"eur", "usds", "euri"}
 
-def normalizar_simbolo_app(simbolo: str) -> str | None:
+COINGECKO_BASE_URL = "https://api.coingecko.com/api/v3"
+COINGECKO_PROXY_URL = os.environ.get("CRYPTO_TAX_PROXY_URL", "http://192.168.1.222:31280")
+COINGECKO_PROXIES = {
+    "http": COINGECKO_PROXY_URL,
+    "https": COINGECKO_PROXY_URL,
+} if COINGECKO_PROXY_URL else None
+
+COINGECKO_SYMBOL_TO_ID = {
+    "btc": "bitcoin",
+    "bitcoin": "bitcoin",
+    "eth": "ethereum",
+    "ethereum": "ethereum",
+    "usdt": "tether",
+    "tether": "tether",
+    "usdc": "usd-coin",
+    "usd-coin": "usd-coin",
+    "bnb": "binancecoin",
+    "sol": "solana",
+    "solana": "solana",
+    "xrp": "ripple",
+    "ada": "cardano",
+    "ltc": "litecoin",
+    "doge": "dogecoin",
+    "trx": "tron",
+    "sui": "sui",
+    "usds": "usds",
+    "fdusd": "first-digital-usd",
+    "rwusd": "rewards-usd",
+    "euri": "euro-coin",
+    "baby": "babylon",
+    "gps": "goplus-security",
+    "gun": "gunz",
+    "hyper": "hyperlane",
+    "kaito": "kaito",
+    "nil": "nillion",
+    "parti": "particle-network",
+    "sign": "sign-global",
+    "sto": "stakestone",
+    "wct": "connect-token-wct",
+    "gala": "gala",
+    "portal": "portal",
+    "aevo": "aevo",
+    "ethfi": "ether-fi",
+    "ena": "ethena",
+    "saga": "saga",
+    "omni": "omni-network",
+    "rez": "renzo",
+    "not": "notcoin",
+    "waxp": "wax",
+    "cati": "catizen",
+    "hmstr": "hamster-kombat",
+    "scr": "scroll",
+    "vana": "vana",
+    "bio": "bio-protocol",
+    "manta": "manta-network",
+    "ace": "ace",
+    "nfp": "nfprompt",
+    "alt": "alchemy-pay",
+    "pixel": "pixels",
+    "ai": "flowiseai",
+    "xai": "xai",
+}
+
+BINANCE_BASE_URL = "https://api.binance.com/api/v3"
+BINANCE_PROXY_URL = os.environ.get("CRYPTO_TAX_PROXY_URL", "http://192.168.1.222:31280")
+BINANCE_PROXIES = {
+    "http": BINANCE_PROXY_URL,
+    "https": BINANCE_PROXY_URL,
+} if BINANCE_PROXY_URL else None
+
+
+def _quiet_yf_history(ticker_obj, **kwargs):
+    """Try a yfinance history call while optionally suppressing noisy stderr warnings."""
+    quiet = os.environ.get("CRYPTO_TAX_QUIET_YF", "1") != "0"
+    if not quiet:
+        return ticker_obj.history(**kwargs)
+
+    try:
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            return ticker_obj.history(**kwargs)
+    except Exception:
+        # If redirection itself fails, fall back to the normal call.
+        return ticker_obj.history(**kwargs)
+
+# --- CACHÉS ---
+_yf_price_cache: dict[str, dict[datetime.date, Optional[float]]] = {}
+_yf_fx_cache:    dict[datetime.date, float] = {}
+_binance_price_cache: dict[str, dict[datetime.date, Optional[float]]] = {}
+_coingecko_id_cache: dict[str, Optional[str]] = {}
+_coingecko_price_cache: dict[str, dict[datetime.date, Optional[float]]] = {}
+
+def normalizar_simbolo_app(simbolo: str) -> Optional[str]:
     if not isinstance(simbolo, str):
         return None
     s = simbolo.strip().lower()
+    if s in PRESERVE_SYMBOLS:
+        return s
     for suf in ("usdt", "usd", "-usdt", "-usd"):
         if s.endswith(suf):
             s = s[:-len(suf)]
     return s or None
 
-def _get_yf_crypto_price_usd(ticker: str, fecha: datetime.date) -> float | None:
+def _get_yf_crypto_price_usd(ticker: str, fecha: datetime.date) -> Optional[float]:
     cache = _yf_price_cache.setdefault(ticker, {})
     if fecha in cache:
         return cache[fecha]
@@ -174,7 +272,8 @@ def _get_yf_crypto_price_usd(ticker: str, fecha: datetime.date) -> float | None:
     precio = None
     try:
         yf_obj = yf.Ticker(ticker)
-        df = yf_obj.history(
+        df = _quiet_yf_history(
+            yf_obj,
             start=fecha.isoformat(),
             end=(fecha + datetime.timedelta(days=1)).isoformat(),
             interval="1d"
@@ -183,7 +282,8 @@ def _get_yf_crypto_price_usd(ticker: str, fecha: datetime.date) -> float | None:
             precio = float(df["Close"].iloc[0])
         else:
             # fallback últimos 7 días
-            df2 = yf_obj.history(
+            df2 = _quiet_yf_history(
+                yf_obj,
                 end=(fecha + datetime.timedelta(days=1)).isoformat(),
                 period="7d", interval="1d"
             )
@@ -195,7 +295,114 @@ def _get_yf_crypto_price_usd(ticker: str, fecha: datetime.date) -> float | None:
     cache[fecha] = precio
     return precio
 
-def _get_usd_to_eur_rate(fecha: datetime.date) -> float | None:
+def _get_binance_crypto_price_usd(symbol: str, fecha: datetime.date) -> Optional[float]:
+    key = symbol.strip().lower()
+    if not key:
+        return None
+
+    cache = _binance_price_cache.setdefault(key, {})
+    if fecha in cache:
+        return cache[fecha]
+
+    precio = None
+    pair = f"{key.upper()}USDT"
+    start_ms = int(datetime.datetime(fecha.year, fecha.month, fecha.day, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+    end_ms = int((datetime.datetime(fecha.year, fecha.month, fecha.day, tzinfo=datetime.timezone.utc) + datetime.timedelta(days=1)).timestamp() * 1000)
+    try:
+        response = requests.get(
+            f"{BINANCE_BASE_URL}/klines",
+            params={"symbol": pair, "interval": "1d", "startTime": start_ms, "endTime": end_ms, "limit": 1},
+            timeout=15,
+            proxies=BINANCE_PROXIES,
+            headers={"accept": "application/json", "user-agent": "Mozilla/5.0"},
+        )
+        if response.status_code == 200:
+            data = response.json()
+            if isinstance(data, list) and data:
+                row = data[0]
+                if isinstance(row, list) and len(row) > 4 and row[4] not in (None, ""):
+                    precio = float(row[4])
+    except Exception:
+        precio = None
+
+    cache[fecha] = precio
+    return precio
+
+def _coingecko_get_json(path: str, params: Optional[dict] = None) -> Optional[dict]:
+    try:
+        response = requests.get(
+            f"{COINGECKO_BASE_URL}{path}",
+            params=params,
+            timeout=15,
+            proxies=COINGECKO_PROXIES,
+            headers={"accept": "application/json", "user-agent": "Mozilla/5.0"},
+        )
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+def _resolve_coingecko_id(symbol: str) -> Optional[str]:
+    s = symbol.strip().lower()
+    if not s:
+        return None
+    if s in _coingecko_id_cache:
+        return _coingecko_id_cache[s]
+
+    if s in COINGECKO_SYMBOL_TO_ID:
+        resolved = COINGECKO_SYMBOL_TO_ID[s]
+        _coingecko_id_cache[s] = resolved
+        return resolved
+
+    data = _coingecko_get_json("/search", params={"query": s})
+    resolved = None
+    if data and isinstance(data.get("coins"), list):
+        coins = data["coins"]
+        exact_symbol = [c for c in coins if str(c.get("symbol", "")).lower() == s]
+        candidates = exact_symbol or coins
+        if candidates:
+            ranked = sorted(
+                candidates,
+                key=lambda c: (
+                    0 if str(c.get("symbol", "")).lower() == s else 1,
+                    c.get("market_cap_rank") if c.get("market_cap_rank") is not None else 10**9,
+                    len(str(c.get("name", ""))),
+                ),
+            )
+            resolved = str(ranked[0].get("id")) if ranked[0].get("id") else None
+
+    _coingecko_id_cache[s] = resolved
+    return resolved
+
+def _get_coingecko_crypto_price_usd(symbol: str, fecha: datetime.date) -> Optional[float]:
+    key = symbol.strip().lower()
+    if not key:
+        return None
+
+    cache = _coingecko_price_cache.setdefault(key, {})
+    if fecha in cache:
+        return cache[fecha]
+
+    coingecko_id = _resolve_coingecko_id(key)
+    precio = None
+    if coingecko_id:
+        data = _coingecko_get_json(
+            f"/coins/{coingecko_id}/history",
+            params={"date": fecha.strftime("%d-%m-%Y"), "localization": "false"},
+        )
+        if data:
+            precio = data.get("market_data", {}).get("current_price", {}).get("usd")
+            if precio is not None:
+                try:
+                    precio = float(precio)
+                except Exception:
+                    precio = None
+
+    cache[fecha] = precio
+    return precio
+
+def _get_usd_to_eur_rate(fecha: datetime.date) -> Optional[float]:
     # primero tabla 2024
     if fecha in PREDEFINED_USD_TO_EUR_RATES_FOR_CONVERSION:
         return PREDEFINED_USD_TO_EUR_RATES_FOR_CONVERSION[fecha]
@@ -205,7 +412,9 @@ def _get_usd_to_eur_rate(fecha: datetime.date) -> float | None:
         if fecha in _yf_fx_cache:
             return _yf_fx_cache[fecha]
         try:
-            df = yf.Ticker("EURUSD=X").history(
+            fx_ticker = yf.Ticker("EURUSD=X")
+            df = _quiet_yf_history(
+                fx_ticker,
                 start=fecha.isoformat(),
                 end=(fecha + datetime.timedelta(days=1)).isoformat(),
                 interval="1d"
@@ -215,13 +424,27 @@ def _get_usd_to_eur_rate(fecha: datetime.date) -> float | None:
                 usd_eur = round(1 / eur_usd, 8)
                 _yf_fx_cache[fecha] = usd_eur
                 return usd_eur
+            # Fallback (finde/festivo): usar último cierre disponible reciente.
+            df2 = _quiet_yf_history(
+                fx_ticker,
+                end=(fecha + datetime.timedelta(days=1)).isoformat(),
+                period="7d",
+                interval="1d"
+            )
+            if not df2.empty:
+                close = df2["Close"].dropna()
+                if not close.empty:
+                    eur_usd = float(close.iloc[-1])
+                    usd_eur = round(1 / eur_usd, 8)
+                    _yf_fx_cache[fecha] = usd_eur
+                    return usd_eur
         except Exception:
             pass
 
     # si es 2024 y faltan datos, o fallback falla:
     return None
 
-def obtener_precio_historico_eur(raw_symbol: str, fecha: datetime.date) -> float | None:
+def obtener_precio_historico_eur(raw_symbol: str, fecha: datetime.date) -> Optional[float]:
     sym = normalizar_simbolo_app(raw_symbol)
     if not sym:
         return None
@@ -232,15 +455,20 @@ def obtener_precio_historico_eur(raw_symbol: str, fecha: datetime.date) -> float
     if sym == "eur":
         return 1.0
 
+    # stablecoins a 1 USD (sin depender de precio de mercado en YF)
+    if sym in USD_LIKE_SYMBOLS:
+        tasa = _get_usd_to_eur_rate(fecha)
+        return round(1.0 * tasa, 8) if tasa is not None else None
+
     # precio cripto en USD
     ticker = YAHOO_CRYPTO_SYMBOLS.get(sym, f"{sym.upper()}-USD")
     precio_usd = _get_yf_crypto_price_usd(ticker, fecha)
     if precio_usd is None:
+        precio_usd = _get_binance_crypto_price_usd(sym, fecha)
+    if precio_usd is None:
+        precio_usd = _get_coingecko_crypto_price_usd(sym, fecha)
+    if precio_usd is None:
         return None
-
-    # stablecoins a 1 USD
-    if sym in ("usdt", "usdc", "dai", "busd", "fdusd"):
-        precio_usd = 1.0
 
     # convertir a EUR
     tasa = _get_usd_to_eur_rate(fecha)

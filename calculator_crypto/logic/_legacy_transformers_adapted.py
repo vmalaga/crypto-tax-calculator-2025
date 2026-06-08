@@ -2,10 +2,20 @@
 
 import pandas as pd
 from datetime import datetime
+import unicodedata
 from .api_pricing import YAHOO_CRYPTO_SYMBOLS  # para obtener las claves conocidas
 
 # Construimos el set de monedas “USD-like” y de todas las criptos listadas
 KNOWN_CURRENCIES = set(YAHOO_CRYPTO_SYMBOLS.keys()) | {"eur"}
+
+
+def _normalizar_nombre_columna(col_name):
+    """Normaliza cabeceras para soportar variantes con acentos y espacios."""
+    text = str(col_name).strip().lower()
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.replace(" ", "_")
+    return text
 
 def normalizar_simbolo_cripto_legacy(simbolo_bruto):
     """
@@ -45,7 +55,7 @@ def _convertir_a_eur_si_necesario(valor, moneda, fecha_obj, fn_obtener_precio, e
     if moneda_norm == "eur":
         return float(valor)
 
-    usd_like = {"usd","usdt","usdc","busd","dai","tusd","fdusd"}
+    usd_like = {"usd", "usdt", "usdc", "busd", "dai", "tusd", "fdusd", "rwusd"}
     if moneda_norm in usd_like:
         tasa = fn_obtener_precio("usd", fecha_obj)
         if tasa is not None:
@@ -62,18 +72,50 @@ def transformar_binance_adaptado(df_raw: pd.DataFrame, fn_obtener_precio):
     Extrae COMPRAS, VENTAS e INGRESOS, convierte todo a EUR.
     """
     df = df_raw.copy()
-    df.columns = [c.strip().lower() for c in df.columns]
+    df.columns = [_normalizar_nombre_columna(c) for c in df.columns]
 
-    # Renombrar fecha UTC
-    if 'date(utc)' in df.columns and 'utc_time' not in df.columns:
-        df.rename(columns={'date(utc)': 'utc_time'}, inplace=True)
+    # Soporte de cabeceras Binance en inglés y español.
+    # Incluye también columnas no críticas para homogeneizar el CSV completo.
+    header_aliases = {
+        "id_de_usuario": "user_id",
+        "uid": "user_id",
+        "tiempo": "utc_time",
+        "fecha": "utc_time",
+        "date(utc)": "utc_time",
+        "date_utc": "utc_time",
+        "cuenta": "account",
+        "account": "account",
+        "operacion": "operation",
+        "operation": "operation",
+        "moneda": "coin",
+        "coin": "coin",
+        "cambio": "change",
+        "change": "change",
+        "observacion": "remark",
+        "remarks": "remark",
+        "remark": "remark",
+    }
+    df.rename(columns={c: header_aliases.get(c, c) for c in df.columns}, inplace=True)
+
     if 'utc_time' not in df.columns:
-        raise ValueError("Binance CSV requiere columna 'UTC_Time' o 'Date(UTC)'.")
+        raise ValueError("Binance CSV requiere columna de fecha/hora: 'UTC_Time', 'Date(UTC)' o 'Tiempo'.")
+    required_cols = {"operation", "coin", "change"}
+    faltantes = [c for c in sorted(required_cols) if c not in df.columns]
+    if faltantes:
+        raise ValueError(
+            "Binance CSV requiere columnas: "
+            + ", ".join(["'Operation'/'Operación'", "'Coin'/'Moneda'", "'Change'/'Cambio'"])
+            + "."
+        )
 
-    # Preparar fechas y filtrar 2024
-    df['fecha_dt'] = pd.to_datetime(df['utc_time'], errors='coerce')
+    # Preparar fechas y filtrar 2025.
+    # Binance suele exportar "25-01-01 01:21:49" (yy-mm-dd HH:MM:SS).
+    df['fecha_dt'] = pd.to_datetime(df['utc_time'], format='%y-%m-%d %H:%M:%S', errors='coerce')
+    if df['fecha_dt'].isna().all():
+        # Fallback para otros formatos de exportación.
+        df['fecha_dt'] = pd.to_datetime(df['utc_time'], errors='coerce')
     df['fecha'] = df['fecha_dt'].dt.date
-    df = df[df['fecha_dt'].dt.year == 2024]
+    df = df[df['fecha_dt'].dt.year == 2025]
 
     if df.empty:
         cols = ['fecha','tipo','cripto','cantidad','valor_eur','fee_eur']
@@ -242,8 +284,8 @@ def transformar_koinly_adaptado(df_raw: pd.DataFrame, fn_obtener_precio):
 
     # 1) Crear columna datetime para filtrado
     df['fecha_dt'] = pd.to_datetime(df['date'], errors='coerce')
-    # 2) Filtrar sólo año 2024 usando fecha_dt
-    df = df[df['fecha_dt'].dt.year == 2024]
+    # 2) Filtrar sólo año 2025 usando fecha_dt
+    df = df[df['fecha_dt'].dt.year == 2025]
     # 3) Extraer fecha como date
     df['fecha'] = df['fecha_dt'].dt.date
 

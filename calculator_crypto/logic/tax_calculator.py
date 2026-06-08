@@ -29,13 +29,21 @@ def calcular_fifo(df_operaciones: pd.DataFrame) -> pd.DataFrame:
     for _, f in df.iterrows():
         tipo = f['tipo']
         cripto = str(f['cripto']).lower()
-        cantidad = float(f['cantidad'])
-        valor = float(f['valor_eur'])
-        fee   = float(f.get('fee_eur', 0.0))
+        cantidad = pd.to_numeric(f.get('cantidad'), errors='coerce')
+        valor = pd.to_numeric(f.get('valor_eur'), errors='coerce')
+        fee = pd.to_numeric(f.get('fee_eur', 0.0), errors='coerce')
         fecha = f['fecha']
 
-        if cantidad <= 0 or not cripto:
+        if pd.isna(cantidad) or cantidad <= 0 or not cripto:
             continue
+
+        # Si no tenemos valor monetario, no podemos calcular FIFO con seguridad.
+        # Se omite la fila para evitar romper la app con operaciones sin precio histórico.
+        if pd.isna(valor):
+            continue
+
+        if pd.isna(fee):
+            fee = 0.0
 
         if cripto not in colas:
             colas[cripto] = deque()

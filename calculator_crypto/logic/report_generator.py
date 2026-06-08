@@ -5,7 +5,13 @@ from io import BytesIO
 import xlsxwriter
 from datetime import datetime
 
-def exportar_excel(df_resultados: pd.DataFrame, df_ingresos: pd.DataFrame = None) -> BytesIO:
+
+def exportar_excel(
+    df_resultados: pd.DataFrame,
+    df_ingresos: pd.DataFrame = None,
+    df_ganancias_agrupadas: pd.DataFrame = None,
+    df_ingresos_agrupados: pd.DataFrame = None,
+) -> BytesIO:
     output = BytesIO()
 
     # Totales para observaciones
@@ -33,8 +39,8 @@ def exportar_excel(df_resultados: pd.DataFrame, df_ingresos: pd.DataFrame = None
         total_curr  = workbook.add_format({'bold': True, 'bg_color': '#F2F2F2', 'num_format': '#,##0.00 €', 'top': 1, 'bottom': 1})
 
        
-        # === Hoja 1: Ganancias 2024 ===
-        sheet_gan = "Ganancias 2024"
+        # === Hoja 1: Ganancias 2025 ===
+        sheet_gan = "Ganancias 2025"
         if not df_resultados.empty:
             # Seleccionamos sólo las columnas realmente disponibles
             desired_cols = [
@@ -89,8 +95,8 @@ def exportar_excel(df_resultados: pd.DataFrame, df_ingresos: pd.DataFrame = None
             ws = workbook.add_worksheet(sheet_gan)
             ws.write("A1", "No se generaron ganancias o pérdidas patrimoniales.", bold)
 
-        # === Hoja 2: Ingresos 2024 ===
-        sheet_ing = "Ingresos 2024"
+        # === Hoja 2: Ingresos 2025 ===
+        sheet_ing = "Ingresos 2025"
         if df_ingresos is not None and not df_ingresos.empty:
             df_i = df_ingresos[[
                 "fecha", "tipo", "cripto", "cantidad", "valor_eur", "fee_eur"
@@ -127,6 +133,47 @@ def exportar_excel(df_resultados: pd.DataFrame, df_ingresos: pd.DataFrame = None
             ws2 = workbook.add_worksheet(sheet_ing)
             ws2.write("A1", "No se detectaron ingresos (staking, airdrops, intereses).", bold)
 
+        # === Hoja 2b: Resumen agrupado por moneda ===
+        sheet_res = "Resumen por moneda"
+        ws_res = workbook.add_worksheet(sheet_res)
+        ws_res.set_column("A:A", 18)
+        ws_res.set_column("B:F", 18)
+
+        row_cursor = 0
+        ws_res.write(row_cursor, 0, "Resumen agrupado de ganancias por moneda", header_fmt)
+        row_cursor += 2
+        if df_ganancias_agrupadas is not None and not df_ganancias_agrupadas.empty:
+            df_rg = df_ganancias_agrupadas.copy()
+            if 'ganancia_perdida_eur' in df_rg.columns:
+                df_rg = df_rg[['cripto', 'operaciones', 'cantidad_vendida', 'valor_transmision_neto_eur', 'coste_adquisicion_total_eur', 'ganancia_perdida_eur']]
+            df_rg.to_excel(writer, sheet_name=sheet_res, index=False, startrow=row_cursor + 1, header=False, na_rep="")
+            for col, name in enumerate(df_rg.columns):
+                ws_res.write(row_cursor, col, name, header_fmt)
+                if 'ganancia' in name or 'valor' in name or 'coste' in name or 'cantidad' in name:
+                    ws_res.set_column(col, col, 18, curr_fmt)
+                else:
+                    ws_res.set_column(col, col, max(12, len(name) + 2))
+            row_cursor += len(df_rg) + 3
+        else:
+            ws_res.write(row_cursor, 0, "No hay ganancias para agrupar.", bold)
+            row_cursor += 3
+
+        ws_res.write(row_cursor, 0, "Resumen agrupado de ingresos por moneda", header_fmt)
+        row_cursor += 2
+        if df_ingresos_agrupados is not None and not df_ingresos_agrupados.empty:
+            df_ri = df_ingresos_agrupados.copy()
+            if 'valor_eur' in df_ri.columns:
+                df_ri = df_ri[['cripto', 'operaciones', 'cantidad', 'valor_eur', 'fee_eur']]
+            df_ri.to_excel(writer, sheet_name=sheet_res, index=False, startrow=row_cursor + 1, header=False, na_rep="")
+            for col, name in enumerate(df_ri.columns):
+                ws_res.write(row_cursor, col, name, header_fmt)
+                if 'valor' in name or 'fee' in name or 'cantidad' in name:
+                    ws_res.set_column(col, col, 18, curr_fmt)
+                else:
+                    ws_res.set_column(col, col, max(12, len(name) + 2))
+        else:
+            ws_res.write(row_cursor, 0, "No hay ingresos para agrupar.", bold)
+
         # === Hoja 3: Observaciones ===
         sheet_obs = "Observaciones"
         ws3 = workbook.add_worksheet(sheet_obs)
@@ -135,7 +182,7 @@ def exportar_excel(df_resultados: pd.DataFrame, df_ingresos: pd.DataFrame = None
 
         # Título principal
         ws3.merge_range(0, 0, 0, 1,
-            "📝 Instrucciones fiscales para IRPF – Modelo 100 (España, 2025)",
+            "📝 Instrucciones fiscales para IRPF – Modelo 100 (España, 2026)",
             header_fmt
         )
 
